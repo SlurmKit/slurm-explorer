@@ -23,7 +23,7 @@ Starting with 0.6.7, the extension ID is `xx025.slurm-explorer`. If you installe
 
 In the Remote-SSH window, open the Extensions view and choose **… → Check for Extension Updates**. Update the copy installed on the SSH host, then run **Developer: Reload Window**.
 
-If the update is not listed yet, download a `.vsix` from [GitHub Releases](https://github.com/xx025/slurm-explorer/releases/latest) and run **Extensions: Install from VSIX...** in the remote window. The repository and release assets are publicly accessible.
+If the update is not listed yet, download a `.vsix` from [GitHub Releases](https://github.com/xx025/slurm-explorer/releases/latest) and run **Extensions: Install from VSIX...** in the remote window. GitHub release assets require repository access.
 
 The job view's **↻** button refreshes job data; extension updates are checked separately.
 

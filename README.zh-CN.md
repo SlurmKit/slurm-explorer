@@ -19,7 +19,7 @@
 
 在 Remote-SSH 窗口的扩展页点击 **… → Check for Extension Updates（检查扩展更新）**，更新安装在 SSH 主机上的扩展。更新后执行 **Developer: Reload Window（开发人员：重新加载窗口）**。
 
-如果更新尚未显示，也可以从 [GitHub Releases](https://github.com/xx025/slurm-explorer/releases/latest) 下载 `.vsix`，在远端窗口执行 **Extensions: Install from VSIX...** 安装。仓库和发布附件均可公开访问。
+如果更新尚未显示，也可以从 [GitHub Releases](https://github.com/xx025/slurm-explorer/releases/latest) 下载 `.vsix`，在远端窗口执行 **Extensions: Install from VSIX...** 安装。下载 GitHub 发布附件需要仓库访问权限。
 
 任务视图的 **↻** 只刷新任务数据，不检查扩展版本更新。
 

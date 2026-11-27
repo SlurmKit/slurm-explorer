@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+- Show available job actions directly at the top of job details for eligible jobs owned by the signed-in user.
+- Keep cancellation and requeue confirmations, and verify the current job state before applying an action.
+
 ## 0.7.0
 
 - Add a job menu for owners to cancel, hold, release, and requeue jobs or adjust Nice, depending on the current job state.

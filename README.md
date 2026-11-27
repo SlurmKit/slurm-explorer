@@ -39,6 +39,16 @@ The queue refreshes every 30 seconds by default. Select **↻** for a manual ref
 
 Slurm privacy settings and filesystem permissions still apply when viewing other users' jobs and logs.
 
+## Manage jobs
+
+Right-click an eligible job you own and choose **Manage Slurm Job…**. Pending jobs show their scheduling priority in the list. Job details show both the priority calculated by Slurm and the Nice adjustment when available.
+
+- **Pending:** Hold, cancel, or adjust Nice. Enter zero to clear the Nice adjustment. Positive values lower priority, and negative values require Slurm privileges.
+- **Held by you:** Release to make the job eligible for scheduling again, or cancel it.
+- **Running or suspended:** Cancel or requeue a batch job. Requeue stops the current run and restarts the batch script from the beginning when it is scheduled again.
+
+Cancel and requeue require confirmation. Operations target an individual job or array task and use your existing Slurm permissions on the connected host. Array-wide and heterogeneous job operations are outside this menu.
+
 ## Partitions and nodes
 
 The Slurm sidebar uses three independent native VS Code views: **Jobs, Partitions and Nodes**. Select a view header to collapse or expand it; drag to reorder, resize it, or hide it through the view menu. Partitions and Nodes start collapsed and load when expanded.

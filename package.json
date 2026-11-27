@@ -2,7 +2,7 @@
   "name": "slurm-explorer",
   "displayName": "Slurm Explorer: Jobs, Nodes & Partitions",
   "description": "%extension.description%",
-  "version": "0.6.7",
+  "version": "0.7.0",
   "publisher": "xx025",
   "license": "MIT",
   "engines": {
@@ -106,6 +106,10 @@
         "icon": "$(file-code)"
       },
       {
+        "command": "slurm.manageJob",
+        "title": "%command.manageJob%"
+      },
+      {
         "command": "slurm.clearCache",
         "title": "%command.clearCache%"
       }
@@ -145,6 +149,12 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "slurm.manageJob",
+          "when": "false"
+        }
+      ],
       "view/title": [
         {
           "command": "slurm.refresh",
@@ -184,23 +194,28 @@
       ],
       "view/item/context": [
         {
+          "command": "slurm.manageJob",
+          "when": "view == slurmJobs && viewItem == slurmManagedJob",
+          "group": "navigation@1"
+        },
+        {
           "command": "slurm.stdout",
-          "when": "view == slurmJobs && viewItem == slurmJob",
+          "when": "view == slurmJobs && viewItem =~ /^slurm(Managed)?Job$/",
           "group": "inline@1"
         },
         {
           "command": "slurm.stderr",
-          "when": "view == slurmJobs && viewItem == slurmJob",
+          "when": "view == slurmJobs && viewItem =~ /^slurm(Managed)?Job$/",
           "group": "logs@1"
         },
         {
           "command": "slurm.copyId",
-          "when": "view == slurmJobs && viewItem == slurmJob",
+          "when": "view == slurmJobs && viewItem =~ /^slurm(Managed)?Job$/",
           "group": "logs@2"
         },
         {
           "command": "slurm.script",
-          "when": "view == slurmJobs && viewItem == slurmJob",
+          "when": "view == slurmJobs && viewItem =~ /^slurm(Managed)?Job$/",
           "group": "logs@3"
         }
       ]

@@ -4,10 +4,10 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { parseQueue, parseControl, parseAccounting, validateJobId, escapeHtml, SEPARATOR } = require("../dist/model");
-const { SlurmClient, runCommand } = require("../dist/slurm");
+const { SlurmClient, jobActions, niceValue, runCommand } = require("../dist/slurm");
 const { logPath, readTail } = require("../dist/logs");
 
-const queueLine = ["123_4", "alice", "PENDING", "gpu", "0:00", "1:00:00", "1", "8", "16G", "gpu:1", "(Resources)", "train | test"].join(SEPARATOR);
+const queueLine = ["123_4", "alice", "PENDING", "gpu", "0:00", "1:00:00", "1", "8", "16G", "gpu:1", "(Resources)", "23500", "0", "2026-11-09T10:00:00", "train | test"].join(SEPARATOR);
 const accountingLine = ["123_4", "train | test", "alice", "COMPLETED", "gpu", "00:04:00", "01:00:00", "8", "16Gn", "cpu=8,gres/gpu=1", "node01", "0:0", "2026-11-09T10:00:00", "2026-11-09T10:04:00", "/shared/run with spaces"].join(SEPARATOR);
 const controlLine = "JobId=123_4 ArrayJobId=123 ArrayTaskId=4 JobName=train | test UserId=alice(1000) JobState=RUNNING Reason=None NumCPUs=8 WorkDir=/shared/run with spaces StdOut=/shared/run with spaces/out_%A_%a.log StdErr=/shared/run with spaces/error.log Command=/bin/bash run.sh";
 const defaultSettings = () => ({ user: "alice", binDirectory: "", timeoutSeconds: 2, historyDays: 7 });
@@ -18,6 +18,8 @@ test("queue preserves job names and parses arrays, memory, GRES and pending reas
   assert.equal(job.name, "train | test");
   assert.equal(job.resources, "gpu:1");
   assert.equal(job.reason, "(Resources)");
+  assert.equal(job.priority, "23500");
+  assert.equal(job.nice, "0");
   assert.deepEqual(parseQueue("\n"), []);
   assert.throws(() => parseQueue("broken output"), /Unexpected/);
 });
@@ -194,4 +196,64 @@ test("absent, interactive, unsupported and denied scripts show actionable errors
     throw new Error(command === "scontrol" ? "Access denied" : "unrecognized option --batch-script");
   });
   await assert.rejects(client.batchScript("42"), error => /Access denied/.test(error.message) && /unrecognized option/.test(error.message));
+});
+
+test("job actions use exact job IDs, current state and controller permissions", async () => {
+  const [pending] = parseQueue(queueLine);
+  const held = { ...pending, reason: "(JobHeldUser)", priority: "0" };
+  const running = { ...pending, state: "RUNNING" };
+  assert.deepEqual(jobActions(pending, "alice"), ["hold", "nice", "cancel"]);
+  assert.deepEqual(jobActions(held, "alice"), ["release", "cancel"]);
+  assert.deepEqual(jobActions({ ...held, reason: "(JobHeldAdmin)" }, "alice"), ["cancel"]);
+  assert.deepEqual(jobActions(pending, "bob"), []);
+  assert.deepEqual(jobActions({ ...pending, id: "123+0" }, "alice"), []);
+  assert.deepEqual(jobActions({ ...pending, state: "FAILED" }, "alice"), []);
+
+  const calls = [];
+  let active = pending;
+  let batchFlag = "1";
+  const client = new SlurmClient(defaultSettings, () => {}, async (command, args) => {
+    calls.push([command, ...args]);
+    if (command === "squeue") {
+      return [active.id, active.user, active.state, active.partition, active.elapsed, active.timeLimit,
+        active.nodes, active.cpus, active.memory, active.resources, active.reason, active.priority,
+        active.nice, active.submitted, active.name].join(SEPARATOR);
+    }
+    if (args[0] === "show") { return `JobId=456 ArrayJobId=123 ArrayTaskId=4 BatchFlag=${batchFlag}`; }
+    return "";
+  });
+
+  await client.operate(pending, "alice", "nice", "-100");
+  assert.deepEqual(calls[1], ["scontrol", "update", "JobId=123_4", "Nice=-100"]);
+  assert.ok(calls[0].includes("--jobs=123_4"));
+  await client.operate(pending, "alice", "hold");
+  assert.deepEqual(calls.at(-1), ["scontrol", "uhold", "123_4"]);
+  active = held;
+  await client.operate(held, "alice", "release");
+  assert.deepEqual(calls.at(-1), ["scontrol", "release", "123_4"]);
+  await client.operate(held, "alice", "cancel");
+  assert.deepEqual(calls.at(-1), ["scancel", "123_4"]);
+
+  active = running;
+  await client.operate(running, "alice", "requeue");
+  assert.deepEqual(calls.at(-1), ["scontrol", "requeue", "Incomplete", "123_4"]);
+  batchFlag = "0";
+  await assert.rejects(client.operate(running, "alice", "requeue"), /Only batch jobs/);
+  await assert.rejects(client.operate(pending, "alice", "hold"), /changed state/);
+  active = { ...running, submitted: "2026-11-09T11:00:00" };
+  await assert.rejects(client.operate(running, "alice", "cancel"), /no longer available/);
+  active = { ...running, user: "bob" };
+  await assert.rejects(client.operate(running, "alice", "cancel"), /no longer available/);
+  active = { ...running, id: "123_5" };
+  await assert.rejects(client.operate(running, "alice", "cancel"), /no longer available/);
+  assert.equal(calls.filter(call => call[0] === "scancel").length, 1);
+});
+
+test("Nice accepts zero and signed integers within Slurm's range", () => {
+  assert.equal(niceValue(" 0 "), 0);
+  assert.equal(niceValue("+2147483645"), 2147483645);
+  assert.equal(niceValue("-2147483645"), -2147483645);
+  for (const value of ["", "1.5", "2e3", "2147483646", "-2147483646", "10 Priority=0"]) {
+    assert.throws(() => niceValue(value), /integer between/);
+  }
 });

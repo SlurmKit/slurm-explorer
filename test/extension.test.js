@@ -12,6 +12,7 @@ function harness(initialGate, cacheRoot, values = {}) {
   const state = {
     values: { refreshSeconds: 0, cacheEnabled: false, ...values }, configurationListeners: [], commands: new Map(),
     selections: [], inputs: [], queries: [], panels: [], errors: [], messages: [],
+    warnings: [], confirmations: [], operations: [],
     historyQueries: [], quickPickCalls: 0, executed: [], revealed: [], terminals: [], documents: new Map(), editors: [],
     views: new Map(), resourceQueries: [], providers: new Map(), closeListeners: [], scriptQueries: []
   };
@@ -26,8 +27,9 @@ function harness(initialGate, cacheRoot, values = {}) {
   const jobs = [own, other].map((user, index) => ({
     id: String(42 + index), name: "train", user, state: "RUNNING", partition: "gpu",
     elapsed: "1:00", timeLimit: "2:00", nodes: "1", cpus: "4", memory: "8G",
-    resources: "gpu:1", reason: "node01"
+    resources: "gpu:1", reason: "node01", priority: "23500", nice: "0", submitted: "2026-11-09T10:00:00"
   }));
+  state.jobs = jobs;
   state.historyData = [
     { id: "100", source: "sacct", raw: "", fields: { JobName: "finished-train", User: own, State: "COMPLETED", Partition: "gpu", Elapsed: "10:00", Start: "2026-11-10T10:00:00", End: "2026-11-10T10:10:00", ExitCode: "0:0" } },
     { id: "101", source: "sacct", raw: "", fields: { JobName: "failed-train", User: own, State: "FAILED", Partition: "gpu", Elapsed: "1:00", Start: "2026-11-10T11:00:00", End: "2026-11-10T11:01:00", ExitCode: "1:0" } },
@@ -115,6 +117,10 @@ function harness(initialGate, cacheRoot, values = {}) {
       },
       showInputBox: async () => state.inputs.shift(),
       showErrorMessage: async text => { state.errors.push(text); },
+      showWarningMessage: async (text, options, button) => {
+        state.warnings.push({ text, options });
+        return state.confirmations.shift() ? button : undefined;
+      },
       showInformationMessage: async text => { state.messages.push(text); },
       withProgress: async (_options, task) => task(),
       createWebviewPanel: () => {
@@ -141,7 +147,14 @@ function harness(initialGate, cacheRoot, values = {}) {
       const user = this.readSettings().user;
       state.queries.push(user);
       if (initialGate && !gated) { gated = true; await initialGate; }
-      return jobs.filter(job => user === "*" || job.user === user);
+      return state.jobs.filter(job => user === "*" || job.user === user);
+    }
+    async currentJob(job) {
+      return state.jobs.find(current => current.id === job.id);
+    }
+    async operate(job, user, action, value) {
+      state.operations.push({ id: job.id, user, action, value });
+      if (state.operateHandler) { await state.operateHandler(job, action, value); }
     }
     async details(id) {
       if (state.detailsHandler) { return state.detailsHandler(id); }
@@ -181,7 +194,7 @@ function harness(initialGate, cacheRoot, values = {}) {
   const clusterModule = { exports: {} };
   new Function("require", "module", "exports", fs.readFileSync(path.join(__dirname, "../dist/cluster.js"), "utf8"))(
     name => name === "vscode" ? api : realRequire(name), clusterModule, clusterModule.exports);
-  const injectedRequire = name => name === "vscode" ? api : name === "./slurm" ? { SlurmClient }
+  const injectedRequire = name => name === "vscode" ? api : name === "./slurm" ? { ...realRequire(name), SlurmClient }
     : name === "./output" ? outputModule.exports : name === "./scripts" ? scriptsModule.exports : name === "./cluster" ? clusterModule.exports : realRequire(name);
   const module = { exports: {} };
   new Function("require", "module", "exports", fs.readFileSync(filename, "utf8"))(injectedRequire, module, module.exports);
@@ -699,4 +712,49 @@ test("queue background capture saves only login-user jobs without loading histor
     assert.equal(app.editors.length,0);
     assert.deepEqual(app.errors,[]);
   } finally {app.dispose();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test("job menu confirms cancellation and refreshes priority in the queue and open details", async () => {
+  const app = harness(undefined, undefined, { user: "*" });
+  try {
+    const pending = { ...app.jobs[0], state: "PENDING", reason: "(Priority)" };
+    app.jobs = [pending, app.jobs[1]];
+    app.detailsHandler = async id => ({
+      id, source: "scontrol", raw: "", fields: {
+        Priority: app.jobs[0].priority, Nice: app.jobs[0].nice, JobState: app.jobs[0].state
+      }
+    });
+    await settle();
+    await app.run("slurm.refresh");
+    const node = { kind: "job", job: app.tree.jobs[0] };
+    assert.equal(app.tree.getTreeItem(node).contextValue, "slurmManagedJob");
+    assert.match(app.tree.getTreeItem(node).description, /Priority 23500/);
+    assert.equal(app.tree.getTreeItem({ kind: "job", job: app.tree.jobs[1] }).contextValue, "slurmJob");
+
+    await app.run("slurm.details", node);
+    assert.match(app.panels[0].webview.html, /<th>Scheduling priority<\/th><td>23500<\/td>/);
+    assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>0<\/td>/);
+
+    app.selections.push("cancel");
+    await app.run("slurm.manageJob", node);
+    assert.equal(app.warnings[0].options.modal, true);
+    assert.match(app.warnings[0].text, /42 · train/);
+    assert.deepEqual(app.operations, []);
+
+    app.operateHandler = async () => {
+      app.jobs = [{ ...pending, priority: "23400", nice: "100" }, app.jobs[1]];
+    };
+    app.selections.push("nice");
+    app.inputs.push("100");
+    await app.run("slurm.manageJob", node);
+    assert.deepEqual(app.operations, [{ id: "42", user: app.own, action: "nice", value: "100" }]);
+    assert.match(app.tree.getTreeItem({ kind: "job", job: app.tree.jobs[0] }).description, /Priority 23400/);
+    assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>100<\/td>/);
+
+    app.selections.push("cancel");
+    app.confirmations.push(true);
+    await app.run("slurm.manageJob", node);
+    assert.equal(app.operations.at(-1).action, "cancel");
+    assert.deepEqual(app.errors, []);
+  } finally { app.dispose(); }
 });

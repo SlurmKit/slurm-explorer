@@ -97,7 +97,7 @@ test("own, all and specified user scopes affect both queue and history queries",
     async (command, args) => {
       calls.push({ command, args });
       if (command === "squeue") {
-        return ["123", user === "*" ? "bob" : user, "RUNNING", "gpu", "1:00", "2:00", "1", "4", "8G", "gpu:1", "node01", "train"].join(SEPARATOR);
+        return ["123", user === "*" ? "bob" : user, "RUNNING", "gpu", "1:00", "2:00", "1", "4", "8G", "gpu:1", "node01", "23500", "0", "2026-11-09T10:00:00", "train"].join(SEPARATOR);
       }
       return "";
     });

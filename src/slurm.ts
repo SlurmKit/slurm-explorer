@@ -10,6 +10,27 @@ export interface Settings {
   historyDays: number;
 }
 
+export type JobAction = "cancel" | "hold" | "release" | "requeue" | "nice";
+
+export function jobActions(job: Job, user: string): JobAction[] {
+  if (job.user !== user || !/^\d+(?:_\d+)?$/.test(job.id)) { return []; }
+  if (job.state === "RUNNING" || job.state === "SUSPENDED") { return ["cancel", "requeue"]; }
+  if (job.state !== "PENDING" && job.state !== "REQUEUE_HOLD") { return []; }
+
+  const reason = job.reason.replace(/^\((.*)\)$/, "$1");
+  if (reason === "JobHeldUser") { return ["release", "cancel"]; }
+  if (reason === "JobHeldAdmin" || job.priority === "0" || job.state === "REQUEUE_HOLD") { return ["cancel"]; }
+  return ["hold", "nice", "cancel"];
+}
+
+const INVALID_NICE = "Enter an integer between -2147483645 and 2147483645.";
+export function niceValue(value: string): number {
+  const input = value.trim();
+  const nice = Number(input);
+  if (!/^[+-]?\d+$/.test(input) || Math.abs(nice) > 2147483645) { throw new UserError(INVALID_NICE); }
+  return nice;
+}
+
 export type Runner = (command: string, args: string[], timeoutMs: number) => Promise<string>;
 
 export const runCommand: Runner = (command, args, timeoutMs) => new Promise((resolve, reject) => {
@@ -52,11 +73,52 @@ export class SlurmClient {
   }
 
   async queue(): Promise<Job[]> {
-    const format = ["%i", "%u", "%T", "%P", "%M", "%l", "%D", "%C", "%m", "%b", "%R", "%j"].join(SEPARATOR);
-    const args = ["--noheader", "--array", "--states=all", `--format=${format}`];
     const user = this.settings().user;
-    if (user && user !== "*") { args.push(`--user=${user}`); }
-    return parseQueue(await this.run("squeue", args));
+    return this.readQueue(user && user !== "*" ? [`--user=${user}`] : []);
+  }
+
+  private async readQueue(filters: string[]): Promise<Job[]> {
+    const format = ["%i", "%u", "%T", "%P", "%M", "%l", "%D", "%C", "%m", "%b", "%R", "%Q", "%y", "%V", "%j"].join(SEPARATOR);
+    return parseQueue(await this.run("squeue", ["--noheader", "--array", "--states=all", `--format=${format}`, ...filters]));
+  }
+
+  async currentJob(previous: Job, user: string): Promise<Job> {
+    const { id } = previous;
+    if (!jobActions(previous, user).length) {
+      throw new UserError("No job actions are available for job {0}.", [id]);
+    }
+    const jobs = await this.readQueue([`--jobs=${id}`]);
+    const matches = jobs.filter(job => job.id === id);
+    const job = matches[0];
+    if (matches.length !== 1 || job.user !== user || !previous.submitted || previous.submitted !== job.submitted) {
+      throw new UserError("Job {0} is no longer available for this operation. Refresh the queue and try again.", [id]);
+    }
+    return job;
+  }
+
+  async operate(previous: Job, user: string, action: JobAction, value = ""): Promise<void> {
+    const directory = this.settings().binDirectory;
+    const job = await this.currentJob(previous, user);
+    const id = job.id;
+    if (!jobActions(job, user).includes(action)) {
+      throw new UserError("Job {0} changed state. Refresh the queue and choose an available action.", [id]);
+    }
+    if (action === "requeue") {
+      const { fields } = parseControl(await this.run("scontrol", ["show", "job", id, "--oneliner"]), id);
+      if (!/^\d+$/.test(fields.BatchFlag ?? "") || Number(fields.BatchFlag) === 0) {
+        throw new UserError("Only batch jobs can be requeued.");
+      }
+    }
+    if (this.settings().binDirectory !== directory) {
+      throw new UserError("The Slurm command directory changed. Refresh the queue and try again.");
+    }
+    switch (action) {
+      case "cancel": await this.run("scancel", [id]); break;
+      case "hold": await this.run("scontrol", ["uhold", id]); break;
+      case "release": await this.run("scontrol", ["release", id]); break;
+      case "requeue": await this.run("scontrol", ["requeue", "Incomplete", id]); break;
+      case "nice": await this.run("scontrol", ["update", `JobId=${id}`, `Nice=${niceValue(value)}`]); break;
+    }
   }
 
   async resources(kind: ResourceKind): Promise<ClusterResource[]> {

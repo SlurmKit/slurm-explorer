@@ -11,6 +11,9 @@ export interface Job {
   memory: string;
   resources: string;
   reason: string;
+  priority: string;
+  nice: string;
+  submitted: string;
 }
 
 export interface JobDetails {
@@ -34,15 +37,16 @@ export function validateJobId(value: string): string {
 export function parseQueue(text: string): Job[] {
   return text.split(/\r?\n/).filter(line => line.trim()).map(line => {
     const parts = line.split(SEPARATOR);
-    if (parts.length < 12) {
+    if (parts.length < 15) {
       throw new UserError("Unexpected squeue output. The query requires the standard Slurm formatted output.");
     }
-    const [id, user, state, partition, elapsed, timeLimit, nodes, cpus, memory, resources, reason] = parts;
+    const [id, user, state, partition, elapsed, timeLimit, nodes, cpus, memory, resources, reason, priority, nice, submitted] = parts;
     return {
       id: id.trim(), user: user.trim(), state: state.trim(), partition: partition.trim(),
       elapsed: elapsed.trim(), timeLimit: timeLimit.trim(), nodes: nodes.trim(),
       cpus: cpus.trim(), memory: memory.trim(), resources: resources.trim(),
-      reason: reason.trim(), name: parts.slice(11).join(SEPARATOR).trim()
+      reason: reason.trim(), priority: priority.trim(), nice: nice.trim(), submitted: submitted.trim(),
+      name: parts.slice(14).join(SEPARATOR).trim()
     };
   });
 }

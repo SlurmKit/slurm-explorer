@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- Add a job menu for owners to cancel, hold, release, and requeue jobs or adjust Nice, depending on the current job state.
+- Confirm cancellation and requeue, and target individual array tasks by their full job IDs.
+- Show scheduling priority in the pending queue and show Priority and Nice in job details.
+
 ## 0.6.7
 
 - Use the Marketplace display name Slurm Explorer: Jobs, Nodes & Partitions; retain Slurm Explorer in the sidebar.

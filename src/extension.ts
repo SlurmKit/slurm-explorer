@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { Job, JobDetails, escapeHtml, groupFor, validateJobId } from "./model";
-import { Settings, SlurmClient } from "./slurm";
-import { createTranslator, errorMessage, resolveLanguage } from "./i18n";
+import { JobAction, Settings, SlurmClient, jobActions, niceValue } from "./slurm";
+import { UserError, createTranslator, errorMessage, resolveLanguage } from "./i18n";
 import { HistoryStore } from "./history";
 import { JobOutput } from "./output";
 import { JobScripts } from "./scripts";
@@ -18,6 +18,14 @@ type HistoryJobNode = { kind: "historyJob"; details: JobDetails };
 type HistoryStatus = { kind: "historyStatus"; status: "loading" | "error" | "empty" };
 type Node = Group | JobNode | HistoryGroup | HistoryJobNode | HistoryStatus;
 type JobInput = JobNode | HistoryJobNode | string;
+
+const jobActionLabels: Record<JobAction, string> = {
+  cancel: "Cancel job",
+  hold: "Hold job",
+  release: "Release job",
+  requeue: "Requeue job",
+  nice: "Adjust priority (Nice)"
+};
 
 function config(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("slurmJobs");
@@ -124,8 +132,11 @@ class JobTree implements vscode.TreeDataProvider<Node>, vscode.Disposable {
     const job = element.job;
     const item = new vscode.TreeItem(`${job.id}  ${job.name}`);
     item.id = `job:${job.id}`;
-    item.description = `${job.user} · ${job.state} · ${job.elapsed} · ${job.partition}`;
-    item.contextValue = "slurmJob";
+    const priority = job.priority ? t("Priority {0}", job.priority) : "";
+    item.description = [
+      groupFor(job.state) === "Pending" ? priority : "", job.user, job.state, job.elapsed, job.partition
+    ].filter(Boolean).join(" · ");
+    item.contextValue = jobActions(job, os.userInfo().username).length ? "slurmManagedJob" : "slurmJob";
     item.command = { command: "slurm.details", title: t("Show Job Details"), arguments: [element] };
     const icon = groupFor(job.state) === "Running" ? "play-circle" : groupFor(job.state) === "Pending" ? "clock" : "circle-outline";
     item.iconPath = new vscode.ThemeIcon(icon);
@@ -133,8 +144,9 @@ class JobTree implements vscode.TreeDataProvider<Node>, vscode.Disposable {
       t("Job: {0} ({1})", job.id, job.name), t("User: {0}", job.user), t("State: {0}", job.state),
       t("Partition: {0}", job.partition), t("Elapsed / limit: {0} / {1}", job.elapsed, job.timeLimit),
       t("CPUs: {0} · Nodes: {1}", job.cpus, job.nodes), t("Requested minimum memory: {0}", job.memory),
-      t("GRES: {0}", job.resources), t("Nodes / pending reason: {0}", job.reason)
-    ].join("\n");
+      t("GRES: {0}", job.resources), t("Nodes / pending reason: {0}", job.reason),
+      priority, job.nice ? t("Nice {0}", job.nice) : ""
+    ].filter(Boolean).join("\n");
     return item;
   }
 
@@ -178,6 +190,7 @@ function renderDetails(details: JobDetails): string {
   const summary: [string, string[]][] = [
     ["State", ["JobState", "State"]], ["User", ["UserId", "User"]],
     ["Partition", ["Partition"]], ["Pending reason", ["Reason"]],
+    ["Scheduling priority", ["Priority"]], ["Nice", ["Nice"]],
     ["Run time", ["RunTime", "Elapsed"]], ["Time limit", ["TimeLimit", "Timelimit"]],
     ["CPUs", ["NumCPUs", "AllocCPUS"]], ["Nodes", ["NumNodes", "NNodes"]],
     ["Requested memory / node", ["MinMemoryNode"]], ["Requested memory / CPU", ["MinMemoryCPU"]],
@@ -243,6 +256,8 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   const panels = new Map<string, vscode.WebviewPanel>();
   const panelDetails = new Map<string, JobDetails>();
+  const panelRefreshes = new WeakMap<vscode.WebviewPanel, number>();
+  const operatingJobs = new Set<string>();
   let pendingRefresh: Promise<void> | undefined;
   let refreshAgain = false;
   let timer: NodeJS.Timeout | undefined;
@@ -285,21 +300,25 @@ export function activate(context: vscode.ExtensionContext): void {
     pendingRefresh = (async () => {
       do {
         refreshAgain = false;
-        const requestedUser = settings().user;
+        const requested = settings();
+        const scopeChanged = () => {
+          const current = settings();
+          return requested.user !== current.user || requested.binDirectory !== current.binDirectory;
+        };
         view.title = t("Jobs");
         view.message = t("Querying Slurm…");
         try {
           const jobs = await client.queue();
           if (disposed) { return; }
-          if (requestedUser !== settings().user) { refreshAgain = true; continue; }
+          if (scopeChanged()) { refreshAgain = true; continue; }
           tree.update(jobs);
           cacheJobs(jobs);
           await vscode.commands.executeCommand("setContext", "slurm.hasJobs", jobs.length > 0);
-          view.message = t("{0} · {1} jobs · {2}", userLabel(requestedUser), jobs.length, new Date().toLocaleTimeString(locale()))
+          view.message = t("{0} · {1} jobs · {2}", userLabel(requested.user), jobs.length, new Date().toLocaleTimeString(locale()))
             + (tree.filter ? t(" · filter: {0}", tree.filter) : "");
         } catch (error) {
           if (disposed) { return; }
-          if (requestedUser !== settings().user) { refreshAgain = true; continue; }
+          if (scopeChanged()) { refreshAgain = true; continue; }
           view.message = `${tree.jobs.length ? t("Showing previous results. ") : ""}${message(error)}`;
         }
       } while (refreshAgain && !disposed);
@@ -351,6 +370,18 @@ export function activate(context: vscode.ExtensionContext): void {
     await jobScripts.open(id, () => request === scriptRequest);
   }
 
+  async function refreshDetails(id: string): Promise<void> {
+    const panel = panels.get(id);
+    if (!panel) { return; }
+    const request = (panelRefreshes.get(panel) ?? 0) + 1;
+    panelRefreshes.set(panel, request);
+    const details = await client.details(id);
+    if (panels.get(id) === panel && panelRefreshes.get(panel) === request) {
+      panelDetails.set(id, details);
+      panel.webview.html = renderDetails(details);
+    }
+  }
+
   async function showDetails(id: string, known?: JobDetails): Promise<void> {
     const existing = panels.get(id);
     if (existing) { existing.reveal(); return; }
@@ -372,7 +403,6 @@ export function activate(context: vscode.ExtensionContext): void {
       dark: vscode.Uri.joinPath(context.extensionUri, "media", "slurm.svg")
     };
     panels.set(id, panel);
-    let current = details;
     let busy = false;
     let closed = false;
     panelDetails.set(id, details);
@@ -381,11 +411,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!data || typeof data !== "object" || !("action" in data) || busy || closed) { return; }
       busy = true;
       try {
-        if (data.action === "refresh") {
-          current = await client.details(id);
-          if (!closed) { panelDetails.set(id, current); panel.webview.html = renderDetails(current); }
-        } else if (data.action === "stdout") { await openLog(id, "StdOut", current); }
-        else if (data.action === "stderr") { await openLog(id, "StdErr", current); }
+        if (data.action === "refresh") { await refreshDetails(id); }
+        else if (data.action === "stdout") { await openLog(id, "StdOut", panelDetails.get(id)); }
+        else if (data.action === "stderr") { await openLog(id, "StdErr", panelDetails.get(id)); }
         else if (data.action === "script") { await openScript(id); }
       } catch (error) { void vscode.window.showErrorMessage(message(error)); }
       finally { busy = false; }
@@ -398,6 +426,58 @@ export function activate(context: vscode.ExtensionContext): void {
       try { await action(input); } catch (error) { void vscode.window.showErrorMessage(message(error)); }
     }));
   }
+
+  register("slurm.manageJob", async input => {
+    if (typeof input !== "object" || input?.kind !== "job") { return; }
+    const { job } = input;
+    const { id } = job;
+    const user = os.userInfo().username;
+    const directory = settings().binDirectory;
+    if (operatingJobs.has(id)) { return; }
+    operatingJobs.add(id);
+    try {
+      const current = await client.currentJob(job, user);
+      const actions = jobActions(current, user);
+      if (!actions.length) { throw new UserError("No job actions are available for job {0}.", [id]); }
+      const title = t("Job {0}", id) + " · " + current.name;
+      const picked = await vscode.window.showQuickPick(actions.map(value => ({
+        label: t(jobActionLabels[value]),
+        value,
+        description: value === "nice" && current.nice ? t("Nice {0}", current.nice) : undefined
+      })), { title });
+      if (!picked) { return; }
+
+      let value = "";
+      if (picked.value === "nice") {
+        const input = await vscode.window.showInputBox({
+          title: `${picked.label} · ${title}`, value: current.nice || "0",
+          prompt: t("Positive values lower priority. Enter 0 to clear the adjustment. Negative values require Slurm privileges."),
+          validateInput: input => { try { niceValue(input); return undefined; } catch (error) { return message(error); } }
+        });
+        if (input === undefined) { return; }
+        value = input;
+      } else if (picked.value === "cancel" || picked.value === "requeue") {
+        const detail = picked.value === "cancel"
+          ? t("This will cancel the selected job. For an array, only the selected task is affected.")
+          : t("This will stop the selected job and return it to the queue. Its batch script will run from the beginning.");
+        const confirmed = await vscode.window.showWarningMessage(
+          `${picked.label} · ${title}`, { modal: true, detail }, picked.label
+        );
+        if (confirmed !== picked.label) { return; }
+      }
+      if (disposed) { return; }
+      if (settings().binDirectory !== directory) {
+        throw new UserError("The Slurm command directory changed. Refresh the queue and try again.");
+      }
+      try {
+        await client.operate(current, user, picked.value, value);
+      } finally {
+        const refreshPanel = refreshDetails(id).catch(error => output.appendLine(`Job ${id}: ${message(error)}`));
+        await Promise.all([refresh(true), tree.refreshHistory(true), refreshPanel]);
+      }
+      void vscode.window.showInformationMessage(t("Slurm accepted the request for job {0}.", id));
+    } finally { operatingJobs.delete(id); }
+  });
 
   register("slurm.refresh", async () => {
     await Promise.all([refresh(), tree.refreshHistory(true), cluster.refreshVisible()]);
@@ -489,7 +569,7 @@ export function activate(context: vscode.ExtensionContext): void {
     view.onDidChangeVisibility(event => { if (event.visible) { void refresh(); } }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration("slurmJobs")) {
-        if (event.affectsConfiguration("slurmJobs.user")) {
+        if (event.affectsConfiguration("slurmJobs.user") || event.affectsConfiguration("slurmJobs.binDirectory")) {
           tree.update([]);
           void vscode.commands.executeCommand("setContext", "slurm.hasJobs", false);
         }

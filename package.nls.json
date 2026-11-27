@@ -1,5 +1,6 @@
 {
   "extension.description": "Explore Slurm jobs, partitions, nodes, accounting history and logs through Remote-SSH.",
+  "command.manageJob": "Manage Slurm Job…",
   "command.refresh": "Slurm: Refresh Jobs",
   "command.filter": "Slurm: Filter Jobs",
   "command.history": "Slurm: Show Job History",

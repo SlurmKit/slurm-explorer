@@ -3,13 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { Job, JobDetails, escapeHtml, groupFor, validateJobId } from "./model";
-import { JobAction, JobActionTarget, Settings, SlurmClient, jobActions, niceValue } from "./slurm";
+import { JobAction, JobActionTarget, Settings, SlurmClient, detailActionTarget, jobActions } from "./slurm";
 import { UserError, createTranslator, errorMessage, resolveLanguage } from "./i18n";
 import { HistoryStore } from "./history";
 import { JobOutput } from "./output";
 import { JobScripts } from "./scripts";
 import { JobCache } from "./cache";
 import { ClusterViews } from "./cluster";
+import { PendingResourceEdit, pendingResourceArguments, pendingResources } from "./pendingResources";
 
 type Group = { kind: "group"; label: string; jobs: Job[] };
 type JobNode = { kind: "job"; job: Job };
@@ -24,7 +25,8 @@ const jobActionLabels: Record<JobAction, string> = {
   hold: "Hold job",
   release: "Release job",
   requeue: "Requeue job",
-  nice: "Adjust priority (Nice)"
+  nice: "Adjust priority (Nice)",
+  resources: "Adjust pending job parameters"
 };
 
 function config(): vscode.WorkspaceConfiguration {
@@ -183,26 +185,52 @@ class JobTree implements vscode.TreeDataProvider<Node>, vscode.Disposable {
 
 function message(error: unknown): string { return errorMessage(error, t); }
 
-function detailActionTarget(details: JobDetails): JobActionTarget | undefined {
-  if (details.source !== "scontrol") { return undefined; }
-  const fields = details.fields;
-  const array = fields.ArrayJobId && fields.ArrayTaskId;
-  const id = array ? `${fields.ArrayJobId}_${fields.ArrayTaskId}` : fields.JobId;
-  const user = fields.UserId?.match(/^(.*)\(\d+\)$/)?.[1];
-  if (id !== details.id || !user || !fields.SubmitTime || !fields.JobState || fields.HetJobId) { return undefined; }
-  return {
-    id, user, state: fields.JobState, reason: fields.Reason ?? "",
-    priority: fields.Priority ?? "", submitted: fields.SubmitTime
-  };
+type ResourceResult = { text: string; error: boolean };
+
+function renderResourceEditor(details: JobDetails, allowNice: boolean, result?: ResourceResult): string {
+  const options = pendingResources(details, allowNice);
+  if (!options.length) { return ""; }
+  const rows = options.map(option => {
+    const key = escapeHtml(option.key);
+    const numeric = option.key === "NumCPUs" || option.key.startsWith("TresPer");
+    const guidance = numeric ? "" : `<small id="hint-${key}">${escapeHtml(t(option.prompt))}</small>`;
+    return `
+      <div class="resource-row">
+        <div class="resource-label"><label for="resource-${key}">${escapeHtml(t(option.label))}</label>${guidance}</div>
+        <input id="resource-${key}" data-field="${key}" ${numeric ? 'inputmode="numeric"' : `aria-describedby="hint-${key}"`}
+          value="${escapeHtml(option.value)}" autocomplete="off" spellcheck="false" required>
+        <span class="resource-original" hidden>${escapeHtml(t("Current value {0}", option.value))}</span>
+      </div>`;
+  }).join("");
+  return `<section id="resource-editor" class="resource-editor" aria-label="${escapeHtml(t(jobActionLabels.resources))}" hidden>
+    <form id="resource-form">
+      ${rows}
+      <div class="resource-footer">
+        <button type="submit" disabled>${escapeHtml(t("Apply changes"))}</button>
+        <button type="reset" class="secondary" disabled>${escapeHtml(t("Reset changes"))}</button>
+      </div>
+    </form>
+    <p id="resource-status" role="status" aria-live="polite" data-error="${result?.error ?? false}">${escapeHtml(result?.text ?? "")}</p>
+  </section>`;
 }
 
-function renderDetails(details: JobDetails): string {
+function renderDetails(details: JobDetails, resourceResult?: ResourceResult): string {
   const target = detailActionTarget(details);
   const escape = escapeHtml;
   const actions = target ? jobActions(target, os.userInfo().username) : [];
-  const buttons = actions.map(action =>
-    `<button data-action="job-${action}">${escape(t(jobActionLabels[action]))}</button>`
-  ).join("");
+  const resourceEditor = actions.includes("resources") ? renderResourceEditor(details, actions.includes("nice"), resourceResult) : "";
+  const shortcuts = [
+    ["cancel", "×"], ["requeue", "↻"], ["release", "▶"], ["hold", "Ⅱ"], ["resources", "⚙"]
+  ] as const;
+  const buttons = shortcuts.filter(([action]) => actions.includes(action)).map(([action, icon]) => {
+    const label = `<span aria-hidden="true">${icon}</span>${escape(t(jobActionLabels[action]))}`;
+    if (action === "resources") {
+      return resourceEditor
+        ? `<button id="resource-toggle" class="job-shortcut" aria-expanded="false" aria-controls="resource-editor">${label}</button>`
+        : "";
+    }
+    return `<button class="job-shortcut" data-action="job-${action}">${label}</button>`;
+  }).join("");
   const fields = details.fields;
   const nonce = randomBytes(18).toString("base64");
   const summary: [string, string[]][] = [
@@ -237,23 +265,120 @@ body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);paddin
 h1{font-size:24px;font-weight:600;margin-bottom:6px} .meta{color:var(--vscode-descriptionForeground);margin:8px 0 20px}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:24px}
 button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:1px solid transparent;padding:7px 13px;cursor:pointer}
-button:hover{background:var(--vscode-button-hoverBackground)}button:focus-visible{outline:1px solid var(--vscode-focusBorder)}
+button:hover:not(:disabled){background:var(--vscode-button-hoverBackground)}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible{outline:1px solid var(--vscode-focusBorder)}
+.resource-editor{border:1px solid var(--vscode-panel-border);padding:4px 16px 10px;margin:-12px 0 24px}
+.resource-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(90px,220px) auto;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--vscode-panel-border)}
+.job-shortcut{display:inline-flex;align-items:center;gap:6px}
+.job-shortcut span{font-size:1.15em;line-height:1}
+.resource-footer{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.secondary{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground)}
+.secondary:hover:not(:disabled){background:var(--vscode-button-secondaryHoverBackground)}
+.resource-original{font-size:.9em;color:var(--vscode-descriptionForeground)}
+.resource-label{min-width:0}
+.resource-label small{display:block;color:var(--vscode-descriptionForeground);margin-top:4px}
+.resource-row input{box-sizing:border-box;width:100%;min-width:0;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,transparent);padding:7px 9px;font:inherit}
+#resource-status{margin:8px 0 0;color:var(--vscode-descriptionForeground)}
+#resource-status:empty{display:none}
+#resource-status[data-error="true"]{color:var(--vscode-errorForeground)}
 table{width:100%;border-collapse:collapse;margin-bottom:24px}th,td{border-bottom:1px solid var(--vscode-panel-border);padding:10px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
 th{width:210px;font-weight:500;color:var(--vscode-descriptionForeground)}td{white-space:pre-wrap}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--vscode-textCodeBlock-background);padding:16px}
 summary{cursor:pointer;padding:12px 0}.note{color:var(--vscode-descriptionForeground);line-height:1.6}
-@media(max-width:540px){body{padding:12px}th{width:125px}}
+@media(max-width:540px){
+  body{padding:12px}th{width:125px}
+  .resource-row{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+  .resource-label{grid-column:1/-1}
+}
 </style></head><body>
 <h1>${escape(t("Job {0}", details.id))} · ${escape(fields.JobName || "")}</h1>
 <p class="meta">${escape(details.source)} · ${escape(new Date().toLocaleString(locale()))}</p>
 ${buttons ? `<div class="actions" role="group" aria-label="${escape(t("Job actions"))}">${buttons}</div>` : ""}
+${resourceEditor}
 <div class="actions"><button data-action="refresh">${escape(t("Refresh details"))}</button><button data-action="stdout">${escape(t("Open stdout"))}</button><button data-action="stderr">${escape(t("Open stderr"))}</button><button data-action="script">${escape(t("View batch script"))}</button></div>
 <table aria-label="${escape(t("Job details"))}">${rows}</table>
 <p class="note">${escape(t("Resource fields describe the request or allocation. Live GPU utilization and actual memory usage require additional cluster accounting or monitoring."))}
 ${details.source === "sacct" ? escape(t("This job was loaded from accounting. Controller-only fields such as log paths may be unavailable.")) : ""}</p>
 <details><summary>${escape(t("All fields"))}</summary><table>${all}</table></details>
 <details><summary>${escape(t("Raw {0} output", details.source))}</summary><pre>${escape(details.raw)}</pre></details>
-<script nonce="${nonce}">const api=acquireVsCodeApi();document.querySelectorAll('button[data-action]').forEach(button=>button.addEventListener('click',()=>api.postMessage({action:button.dataset.action})));</script>
+<script nonce="${nonce}">
+const api = acquireVsCodeApi();
+document.querySelectorAll('button[data-action]').forEach(button => {
+  button.addEventListener('click', () => api.postMessage({action: button.dataset.action}));
+});
+const editor = document.getElementById('resource-editor');
+if (editor) {
+  const toggle = document.getElementById('resource-toggle');
+  const status = document.getElementById('resource-status');
+  const saved = api.getState() || {open: false, drafts: {}};
+  let submitting = false;
+  const form = document.getElementById('resource-form');
+  const inputs = [...form.querySelectorAll('input[data-field]')];
+  const apply = form.querySelector('button[type=submit]');
+  const reset = form.querySelector('button[type=reset]');
+  function syncEditor() {
+    editor.hidden = !saved.open;
+    toggle.setAttribute('aria-expanded', String(saved.open));
+  }
+  function syncButtons() {
+    const changes = inputs.filter(input => input.value.trim() !== input.defaultValue);
+    apply.disabled = submitting || !changes.length || changes.some(input => !input.value.trim());
+    reset.disabled = submitting || !changes.length;
+    for (const input of inputs) {
+      input.readOnly = submitting;
+      const original = input.nextElementSibling;
+      original.hidden = !changes.includes(input);
+    }
+  }
+  toggle.addEventListener('click', () => {
+    saved.open = !saved.open;
+    api.setState(saved);
+    syncEditor();
+    if (saved.open) inputs[0].focus();
+  });
+  for (const input of inputs) {
+    const key = input.dataset.field;
+    const draft = saved.drafts[key];
+    if (draft && draft.previous === input.defaultValue) input.value = draft.value;
+    else delete saved.drafts[key];
+    input.addEventListener('input', () => {
+      saved.drafts[key] = {previous: input.defaultValue, value: input.value};
+      api.setState(saved);
+      syncButtons();
+    });
+  }
+  form.addEventListener('reset', event => {
+    event.preventDefault();
+    for (const input of inputs) input.value = input.defaultValue;
+    saved.drafts = {};
+    api.setState(saved);
+    status.textContent = '';
+    syncButtons();
+  });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (apply.disabled) return;
+    const edits = inputs.filter(input => input.value.trim() !== input.defaultValue)
+      .map(input => ({key: input.dataset.field, previous: input.defaultValue, value: input.value.trim()}));
+    submitting = true;
+    status.textContent = '';
+    syncButtons();
+    api.postMessage({action: 'save-resources', edits});
+  });
+  window.addEventListener('message', event => {
+    const result = event.data;
+    if (result?.type !== 'resource-result') return;
+    submitting = false;
+    status.textContent = result.text;
+    status.dataset.error = String(result.error);
+    syncButtons();
+  });
+  api.setState(saved);
+  syncEditor();
+  syncButtons();
+}
+</script>
 </body></html>`;
 }
 
@@ -276,6 +401,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const panels = new Map<string, vscode.WebviewPanel>();
   const panelDetails = new Map<string, JobDetails>();
   const panelRefreshes = new WeakMap<vscode.WebviewPanel, number>();
+  const panelQueueStates = new WeakMap<vscode.WebviewPanel, string>();
   const operatingJobs = new Set<string>();
   let pendingRefresh: Promise<void> | undefined;
   let refreshAgain = false;
@@ -331,6 +457,7 @@ export function activate(context: vscode.ExtensionContext): void {
           if (disposed) { return; }
           if (scopeChanged()) { refreshAgain = true; continue; }
           tree.update(jobs);
+          refreshChangedPanels(jobs);
           cacheJobs(jobs);
           await vscode.commands.executeCommand("setContext", "slurm.hasJobs", jobs.length > 0);
           view.message = t("{0} · {1} jobs · {2}", userLabel(requested.user), jobs.length, new Date().toLocaleTimeString(locale()))
@@ -389,7 +516,26 @@ export function activate(context: vscode.ExtensionContext): void {
     await jobScripts.open(id, () => request === scriptRequest);
   }
 
-  async function refreshDetails(id: string): Promise<void> {
+  function refreshChangedPanels(jobs: Job[]): void {
+    const user = os.userInfo().username;
+    for (const job of jobs) {
+      const panel = panels.get(job.id);
+      const details = panelDetails.get(job.id);
+      if (!panel || !details || operatingJobs.has(job.id)) { continue; }
+      const target = detailActionTarget(details);
+      const state = [job.state, job.submitted, jobActions(job, user).join(",")].join("|");
+      const displayed = target && [target.state, target.submitted, jobActions(target, user).join(",")].join("|");
+      if (state === displayed || panelQueueStates.get(panel) === state) { continue; }
+      if (!target && details.source === "scontrol" && details.fields.JobState === job.state) { continue; }
+      panelQueueStates.set(panel, state);
+      void refreshDetails(job.id).catch(error => {
+        if (panelQueueStates.get(panel) === state) { panelQueueStates.delete(panel); }
+        output.appendLine(`Job ${job.id}: ${message(error)}`);
+      });
+    }
+  }
+
+  async function refreshDetails(id: string, resourceResult?: ResourceResult): Promise<void> {
     const panel = panels.get(id);
     if (!panel) { return; }
     const request = (panelRefreshes.get(panel) ?? 0) + 1;
@@ -397,13 +543,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const details = await client.details(id);
     if (panels.get(id) === panel && panelRefreshes.get(panel) === request) {
       panelDetails.set(id, details);
-      panel.webview.html = renderDetails(details);
+      panel.webview.html = renderDetails(details, resourceResult);
     }
   }
 
   async function showDetails(id: string, known?: JobDetails): Promise<void> {
     const existing = panels.get(id);
-    if (existing) { existing.reveal(); return; }
+    if (existing) {
+      existing.reveal();
+      if (!known && !operatingJobs.has(id)) { await refreshDetails(id); }
+      return;
+    }
     const details = known ?? await client.details(id);
     if (disposed) { return; }
     if (cacheEnabled()) {
@@ -434,11 +584,39 @@ export function activate(context: vscode.ExtensionContext): void {
         else if (data.action === "stdout") { await openLog(id, "StdOut", panelDetails.get(id)); }
         else if (data.action === "stderr") { await openLog(id, "StdErr", panelDetails.get(id)); }
         else if (data.action === "script") { await openScript(id); }
-        else {
+        else if (data.action === "save-resources") {
+          let attempted = false;
+          let result: ResourceResult;
+          try {
+            const details = panelDetails.get(id);
+            const target = details && detailActionTarget(details);
+            const user = os.userInfo().username;
+            if (!details || !target || !jobActions(target, user).includes("resources")) {
+              throw new UserError("Job {0} is no longer available for this operation. Refresh the queue and try again.", [id]);
+            }
+            if (!("edits" in data) || !Array.isArray(data.edits) || !data.edits.length ||
+                data.edits.some(edit => !edit || typeof edit.key !== "string" ||
+                  typeof edit.previous !== "string" || typeof edit.value !== "string")) {
+              throw new UserError("No resource changes to apply.");
+            }
+            const edits: PendingResourceEdit[] = data.edits;
+            const args = pendingResourceArguments(details, edits, jobActions(target, user).includes("nice"));
+            if (args.length) {
+              attempted = true;
+              await manageJob(target, "resources", edits);
+            }
+            result = { text: t("Resource update saved."), error: false };
+          } catch (error) { result = { text: message(error), error: true }; }
+          if (!closed && attempted) {
+            try { await refreshDetails(id, result); }
+            catch (error) { output.appendLine(`Job ${id}: ${message(error)}`); }
+          }
+          if (!closed) { void panel.webview.postMessage({ type: "resource-result", ...result }); }
+        } else {
           const details = panelDetails.get(id);
           const target = details && detailActionTarget(details);
           const action = target && jobActions(target, os.userInfo().username)
-            .find(action => data.action === `job-${action}`);
+            .find(action => action !== "resources" && action !== "nice" && data.action === `job-${action}`);
           if (target && action) { await manageJob(target, action); }
         }
       } catch (error) { void vscode.window.showErrorMessage(message(error)); }
@@ -453,38 +631,61 @@ export function activate(context: vscode.ExtensionContext): void {
     }));
   }
 
-  async function manageJob(job: JobActionTarget, requested?: JobAction): Promise<void> {
+  async function followRequeue(id: string, previousSubmit: string): Promise<void> {
+    const panel = panels.get(id);
+    for (let attempt = 0; attempt < 5 && panel && panels.get(id) === panel && !disposed; attempt++) {
+      const details = panelDetails.get(id);
+      const target = details && detailActionTarget(details);
+      const state = target?.state;
+      const stillRequeuing = state === "COMPLETING" || state === "REQUEUED" || state === "REQUEUE_FED" ||
+        (state === "RUNNING" || state === "SUSPENDED") && target?.submitted === previousSubmit ||
+        target?.reason === "Cleaning";
+      if (!stillRequeuing) { return; }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (panels.get(id) === panel && !disposed) { await refreshDetails(id); }
+    }
+  }
+
+  async function manageJob(job: JobActionTarget, requested?: JobAction, inlineEdits?: PendingResourceEdit[]): Promise<void> {
     const { id } = job;
     const user = os.userInfo().username;
     const directory = settings().binDirectory;
-    if (operatingJobs.has(id)) { return; }
+    if (operatingJobs.has(id)) {
+      if (inlineEdits) { throw new UserError("Another operation is in progress for job {0}.", [id]); }
+      return;
+    }
     operatingJobs.add(id);
     try {
       const current = await client.currentJob(job, user);
       const actions = jobActions(current, user);
       if (requested && !actions.includes(requested)) {
-        await refreshDetails(id);
+        if (!inlineEdits) { await refreshDetails(id); }
         throw new UserError("Job {0} changed state. Refresh the queue and choose an available action.", [id]);
       }
       if (!actions.length) { throw new UserError("No job actions are available for job {0}.", [id]); }
       const title = t("Job {0}", id) + " · " + current.name;
-      const action = requested ?? (await vscode.window.showQuickPick(actions.map(value => ({
+      const action = requested ?? (await vscode.window.showQuickPick(actions.filter(value => value !== "nice").map(value => ({
         label: t(jobActionLabels[value]),
-        value,
-        description: value === "nice" && current.nice ? t("Nice {0}", current.nice) : undefined
+        value
       })), { title }))?.value;
       if (!action) { return; }
 
       const label = t(jobActionLabels[action]);
-      let value = "";
-      if (action === "nice") {
+      let resourceEdits = inlineEdits;
+      if (action === "resources" && !resourceEdits) {
+        const details = await client.pendingDetails(current, user);
+        const fields = pendingResources(details, actions.includes("nice"));
+        const resource = await vscode.window.showQuickPick(fields.map(option => ({
+          label: t(option.label), description: option.value, value: option.key, option
+        })), { title: `${label} · ${title}` });
+        if (!resource) { return; }
+        const option = resource.option;
         const input = await vscode.window.showInputBox({
-          title: `${label} · ${title}`, value: current.nice || "0",
-          prompt: t("Positive values lower priority. Enter 0 to clear the adjustment. Negative values require Slurm privileges."),
-          validateInput: input => { try { niceValue(input); return undefined; } catch (error) { return message(error); } }
+          title: `${resource.label} · ${title}`, prompt: t(option.prompt), value: option.value,
+          validateInput: input => { try { option.arguments(input); return undefined; } catch (error) { return message(error); } }
         });
-        if (input === undefined) { return; }
-        value = input;
+        if (input === undefined || input.trim() === option.value) { return; }
+        resourceEdits = [{ key: option.key, previous: option.value, value: input }];
       } else if (action === "cancel" || action === "requeue") {
         const detail = action === "cancel"
           ? t("This will cancel the selected job. For an array, only the selected task is affected.")
@@ -499,12 +700,17 @@ export function activate(context: vscode.ExtensionContext): void {
         throw new UserError("The Slurm command directory changed. Refresh the queue and try again.");
       }
       try {
-        await client.operate(current, user, action, value);
+        if (resourceEdits) { await client.updatePendingResources(current, user, resourceEdits); }
+        else if (action !== "resources") { await client.operate(current, user, action); }
       } finally {
-        const refreshPanel = refreshDetails(id).catch(error => output.appendLine(`Job ${id}: ${message(error)}`));
+        const refreshPanel = inlineEdits ? undefined
+          : refreshDetails(id).catch(error => output.appendLine(`Job ${id}: ${message(error)}`));
         await Promise.all([refresh(true), tree.refreshHistory(true), refreshPanel]);
       }
-      void vscode.window.showInformationMessage(t("Slurm accepted the request for job {0}.", id));
+      if (!inlineEdits) { void vscode.window.showInformationMessage(t("Slurm accepted the request for job {0}.", id)); }
+      if (action === "requeue") {
+        void followRequeue(id, current.submitted).catch(error => output.appendLine(`Job ${id}: ${message(error)}`));
+      }
     } finally { operatingJobs.delete(id); }
   }
 

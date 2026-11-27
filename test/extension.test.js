@@ -12,7 +12,7 @@ function harness(initialGate, cacheRoot, values = {}) {
   const state = {
     values: { refreshSeconds: 0, cacheEnabled: false, ...values }, configurationListeners: [], commands: new Map(),
     selections: [], inputs: [], queries: [], panels: [], errors: [], messages: [],
-    warnings: [], confirmations: [], operations: [],
+    warnings: [], confirmations: [], operations: [], resourceUpdates: [], webviewMessages: [],
     historyQueries: [], quickPickCalls: 0, executed: [], revealed: [], terminals: [], documents: new Map(), editors: [],
     views: new Map(), resourceQueries: [], providers: new Map(), closeListeners: [], scriptQueries: []
   };
@@ -126,7 +126,11 @@ function harness(initialGate, cacheRoot, values = {}) {
       createWebviewPanel: () => {
         const listeners = [];
         const panel = {
-          webview: { html: "", onDidReceiveMessage: listener => { panel.receive = listener; return disposable(); } },
+          webview: {
+            html: "",
+            onDidReceiveMessage: listener => { panel.receive = listener; return disposable(); },
+            postMessage: async data => { state.webviewMessages.push(data); }
+          },
           reveal() {},
           onDidDispose(listener) { listeners.push(listener); return disposable(); },
           dispose() { listeners.forEach(listener => listener()); }
@@ -151,6 +155,13 @@ function harness(initialGate, cacheRoot, values = {}) {
     }
     async currentJob(job) {
       return state.jobs.find(current => current.id === job.id);
+    }
+    async pendingDetails(job) {
+      return this.details(job.id);
+    }
+    async updatePendingResources(job, user, edits) {
+      state.resourceUpdates.push({ id: job.id, user, edits });
+      if (state.resourceUpdateHandler) { await state.resourceUpdateHandler(edits); }
     }
     async operate(job, user, action, value) {
       state.operations.push({ id: job.id, user, action, value });
@@ -718,10 +729,12 @@ test("job actions are available from the tree and active job details", async () 
   const app = harness(undefined, undefined, { user: "*" });
   try {
     const pending = { ...app.jobs[0], state: "PENDING", reason: "(Priority)" };
+    let requestedMemory = "8G";
     app.jobs = [pending, app.jobs[1]];
     app.detailsHandler = async id => ({
       id, source: "scontrol", raw: "", fields: {
         JobId: id, UserId: `${app.own}(1000)`, SubmitTime: pending.submitted,
+        MinMemoryNode: requestedMemory,
         Priority: app.jobs[0].priority, Nice: app.jobs[0].nice, JobState: app.jobs[0].state
       }
     });
@@ -735,12 +748,22 @@ test("job actions are available from the tree and active job details", async () 
     await app.run("slurm.details", node);
     assert.match(app.panels[0].webview.html, /<th>Scheduling priority<\/th><td>23500<\/td>/);
     assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>0<\/td>/);
-    for (const action of ["hold", "nice", "cancel"]) {
+    for (const action of ["hold", "cancel"]) {
       assert.ok(app.panels[0].webview.html.includes(`data-action="job-${action}"`));
     }
+    assert.match(app.panels[0].webview.html, /id="resource-toggle"[^>]*aria-expanded="false"/);
+    assert.match(app.panels[0].webview.html, /data-field="MinMemoryNode"/);
+    assert.match(app.panels[0].webview.html, /data-field="Nice"/);
+    const pendingHtml = app.panels[0].webview.html;
+    assert.match(pendingHtml, /aria-hidden="true">⚙<\/span>Adjust pending job parameters/);
+    assert.match(pendingHtml, /aria-hidden="true">Ⅱ<\/span>Hold job/);
+    assert.ok(pendingHtml.indexOf('data-action="job-cancel"') < pendingHtml.indexOf('data-action="job-hold"'));
+    assert.ok(pendingHtml.indexOf('data-action="job-hold"') < pendingHtml.indexOf('id="resource-toggle"'));
+    assert.match(app.panels[0].webview.html, /aria-hidden="true">×<\/span>Cancel job/);
+    assert.doesNotMatch(app.panels[0].webview.html, /data-action="job-nice"/);
     assert.doesNotMatch(app.panels[0].webview.html, /data-action="job-requeue"/);
     await app.run("slurm.details", { kind: "historyJob", details: app.historyData[0] });
-    assert.doesNotMatch(app.panels[1].webview.html, /data-action="job-/);
+    assert.doesNotMatch(app.panels[1].webview.html, /data-action="job-|id="resource-editor"/);
 
     app.selections.push("cancel");
     await app.run("slurm.manageJob", node);
@@ -748,20 +771,70 @@ test("job actions are available from the tree and active job details", async () 
     assert.match(app.warnings[0].text, /42 · train/);
     assert.deepEqual(app.operations, []);
 
-    app.operateHandler = async () => {
-      app.jobs = [{ ...pending, priority: "23400", nice: "100" }, app.jobs[1]];
-    };
-    app.inputs.push("100");
     const quickPicks = app.quickPickCalls;
-    await app.panels[0].receive({ action: "job-nice" });
+    app.resourceUpdateHandler = async edits => {
+      requestedMemory = edits.find(edit => edit.key === "MinMemoryNode").value;
+      const nice = edits.find(edit => edit.key === "Nice").value;
+      app.jobs = [{ ...pending, priority: "23400", nice }, app.jobs[1]];
+    };
+    const edits = [{ key: "MinMemoryNode", previous: "8G", value: "12G" },
+      { key: "Nice", previous: "0", value: "100" }];
+    await app.panels[0].receive({ action: "save-resources", edits: [edits[0], { ...edits[1], value: "invalid" }] });
+    assert.equal(app.webviewMessages.at(-1).error, true);
+    assert.deepEqual(app.resourceUpdates, []);
+    await app.panels[0].receive({ action: "save-resources", edits });
     assert.equal(app.quickPickCalls, quickPicks);
-    assert.deepEqual(app.operations, [{ id: "42", user: app.own, action: "nice", value: "100" }]);
+    assert.equal(app.webviewMessages.at(-1).error, false);
+    assert.match(app.panels[0].webview.html, /Resource update saved/);
+    assert.deepEqual(app.resourceUpdates, [{ id: "42", user: app.own, edits }]);
     assert.match(app.tree.getTreeItem({ kind: "job", job: app.tree.jobs[0] }).description, /Priority 23400/);
     assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>100<\/td>/);
+    assert.match(app.panels[0].webview.html, /<th>Requested memory \/ node<\/th><td>12G<\/td>/);
+
+    app.jobs = [{ ...app.jobs[0], state: "RUNNING" }, app.jobs[1]];
+    await app.panels[0].receive({ action: "refresh" });
+    assert.match(app.panels[0].webview.html, /aria-hidden="true">↻<\/span>Requeue job/);
+    assert.ok(app.panels[0].webview.html.indexOf('data-action="job-cancel"') <
+      app.panels[0].webview.html.indexOf('data-action="job-requeue"'));
+    assert.doesNotMatch(app.panels[0].webview.html, /id="resource-editor"/);
 
     app.confirmations.push(true);
     await app.panels[0].receive({ action: "job-cancel" });
     assert.equal(app.operations.at(-1).action, "cancel");
     assert.deepEqual(app.errors, []);
+  } finally { app.dispose(); }
+});
+
+test("an open details tab reflects a requeued job and saves against its new submission", async () => {
+  const app = harness();
+  try {
+    const running = app.jobs[0];
+    let current = running;
+    app.detailsHandler = async id => ({
+      id, source: "scontrol", raw: "", fields: {
+        JobId: id, UserId: `${app.own}(1000)`, SubmitTime: current.submitted,
+        JobState: current.state, Reason: current.reason, Priority: current.priority, MinMemoryNode: "8G"
+      }
+    });
+    await settle();
+    await app.run("slurm.details", "42");
+    assert.doesNotMatch(app.panels[0].webview.html, /id="resource-editor"/);
+
+    current = { ...running, state: "COMPLETING", reason: "Cleaning" };
+    app.jobs = [current];
+    await app.run("slurm.refresh");
+    await settle();
+    assert.doesNotMatch(app.panels[0].webview.html, /id="resource-editor"/);
+
+    current = { ...running, state: "PENDING", reason: "BeginTime", submitted: "2026-11-27T13:00:00" };
+    app.jobs = [current];
+    await app.run("slurm.refresh");
+    await settle();
+    assert.match(app.panels[0].webview.html, /id="resource-editor"/);
+    assert.match(app.panels[0].webview.html, /2026-11-27T13:00:00/);
+    await app.panels[0].receive({ action: "save-resources", edits: [{ key: "MinMemoryNode", previous: "8G", value: "12G" }] });
+    assert.deepEqual(app.errors, []);
+    assert.equal(app.resourceUpdates.length, 1);
+    assert.equal(app.webviewMessages.at(-1).error, false);
   } finally { app.dispose(); }
 });

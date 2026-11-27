@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2
+
+- Edit CPU, memory, GPU count, time limit, partition, and Nice together in the pending job details, and apply changed fields in one Slurm request.
+- Refresh open job details as requeued jobs return to the queue so their parameters can be edited again.
+- Add icons to job operations and place cancel and requeue first, with the scheduling parameters button last.
+
 ## 0.7.1
 
 - Show available job actions directly at the top of job details for eligible jobs owned by the signed-in user.

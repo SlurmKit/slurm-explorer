@@ -43,11 +43,13 @@ Slurm privacy settings and filesystem permissions still apply when viewing other
 
 Open the details for an eligible job you own to see the available actions at the top. You can also right-click the job and choose **Manage Slurm Job…**. Pending jobs show their scheduling priority in the list. Job details show both the priority calculated by Slurm and the Nice adjustment when available.
 
-- **Pending:** Hold, cancel, or adjust Nice. Enter zero to clear the Nice adjustment. Positive values lower priority, and negative values require Slurm privileges.
+- **Pending:** Hold, cancel, or adjust pending job parameters. Enter zero to clear the Nice adjustment. Positive values lower priority, and negative values require Slurm privileges.
 - **Held by you:** Release to make the job eligible for scheduling again, or cancel it.
 - **Running or suspended:** Cancel or requeue a batch job. Requeue stops the current run and restarts the batch script from the beginning when it is scheduled again.
 
 Cancel and requeue require confirmation. Operations target an individual job or array task and use your existing Slurm permissions on the connected host. Array-wide and heterogeneous job operations are outside this menu.
+
+Open **Adjust pending job parameters** to edit CPU, memory, GPU, time limit, partition and Nice together. Select **Apply changes** to submit the modified fields. The editor preserves the original memory basis and GPU scope and type where available. A GPU request spread across multiple specifications is left out of the editor. Slurm applies its partition and account policies.
 
 ## Partitions and nodes
 

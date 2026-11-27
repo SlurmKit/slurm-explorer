@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
-import { ACCOUNT_FIELDS, ClusterResource, ResourceKind, Job, JobDetails, SEPARATOR, parseAccounting, parseControl, parseQueue, parseResources, validateJobId } from "./model";
+import { ACCOUNT_FIELDS, ClusterResource, ResourceKind, Job, JobDetails, SEPARATOR, groupFor, parseAccounting, parseControl, parseQueue, parseResources, validateJobId } from "./model";
 import { UserError } from "./i18n";
+import { PendingResourceEdit, niceValue, pendingResourceArguments } from "./pendingResources";
 
 export interface Settings {
   user: string;
@@ -10,28 +11,38 @@ export interface Settings {
   historyDays: number;
 }
 
-export type JobAction = "cancel" | "hold" | "release" | "requeue" | "nice";
+export type JobAction = "cancel" | "hold" | "release" | "requeue" | "nice" | "resources";
 
 export type JobActionTarget = Pick<Job, "id" | "user" | "state" | "reason" | "priority" | "submitted">;
+
+export function detailActionTarget(details: JobDetails): JobActionTarget | undefined {
+  if (details.source !== "scontrol") { return undefined; }
+  const fields = details.fields;
+  const array = fields.ArrayJobId && fields.ArrayTaskId;
+  const id = array ? `${fields.ArrayJobId}_${fields.ArrayTaskId}` : fields.JobId;
+  const user = fields.UserId?.match(/^(.*)\(\d+\)$/)?.[1];
+  if (id !== details.id || !user || !fields.SubmitTime || !fields.JobState || fields.HetJobId) { return undefined; }
+  return {
+    id, user, state: fields.JobState, reason: fields.Reason ?? "",
+    priority: fields.Priority ?? "", submitted: fields.SubmitTime
+  };
+}
 
 export function jobActions(job: JobActionTarget, user: string): JobAction[] {
   if (job.user !== user || !/^\d+(?:_\d+)?$/.test(job.id)) { return []; }
   if (job.state === "RUNNING" || job.state === "SUSPENDED") { return ["cancel", "requeue"]; }
-  if (job.state !== "PENDING" && job.state !== "REQUEUE_HOLD") { return []; }
+  if (groupFor(job.state) !== "Pending") { return []; }
 
   const reason = job.reason.replace(/^\((.*)\)$/, "$1");
-  if (reason === "JobHeldUser") { return ["release", "cancel"]; }
-  if (reason === "JobHeldAdmin" || job.priority === "0" || job.state === "REQUEUE_HOLD") { return ["cancel"]; }
-  return ["hold", "nice", "cancel"];
+  if (reason === "Cleaning") { return ["cancel"]; }
+  if (reason === "JobHeldUser") { return ["release", "resources", "cancel"]; }
+  if (reason === "JobHeldAdmin" || job.priority === "0" || job.state === "REQUEUE_HOLD") {
+    return ["resources", "cancel"];
+  }
+  return ["hold", "resources", "nice", "cancel"];
 }
 
-const INVALID_NICE = "Enter an integer between -2147483645 and 2147483645.";
-export function niceValue(value: string): number {
-  const input = value.trim();
-  const nice = Number(input);
-  if (!/^[+-]?\d+$/.test(input) || Math.abs(nice) > 2147483645) { throw new UserError(INVALID_NICE); }
-  return nice;
-}
+export { niceValue } from "./pendingResources";
 
 export type Runner = (command: string, args: string[], timeoutMs: number) => Promise<string>;
 
@@ -98,7 +109,7 @@ export class SlurmClient {
     return job;
   }
 
-  async operate(previous: JobActionTarget, user: string, action: JobAction, value = ""): Promise<void> {
+  async operate(previous: JobActionTarget, user: string, action: Exclude<JobAction, "resources">, value = ""): Promise<void> {
     const directory = this.settings().binDirectory;
     const job = await this.currentJob(previous, user);
     const id = job.id;
@@ -121,6 +132,27 @@ export class SlurmClient {
       case "requeue": await this.run("scontrol", ["requeue", "Incomplete", id]); break;
       case "nice": await this.run("scontrol", ["update", `JobId=${id}`, `Nice=${niceValue(value)}`]); break;
     }
+  }
+
+  async pendingDetails(previous: JobActionTarget, user: string): Promise<JobDetails> {
+    const id = validateJobId(previous.id);
+    const details = parseControl(await this.run("scontrol", ["show", "job", id, "--oneliner"]), id);
+    const current = detailActionTarget(details);
+    if (!current || current.submitted !== previous.submitted || !jobActions(current, user).includes("resources")) {
+      throw new UserError("Job {0} is no longer available for this operation. Refresh the queue and try again.", [id]);
+    }
+    return details;
+  }
+
+  async updatePendingResources(previous: JobActionTarget, user: string, edits: PendingResourceEdit[]): Promise<void> {
+    const directory = this.settings().binDirectory;
+    const details = await this.pendingDetails(previous, user);
+    const target = detailActionTarget(details);
+    const args = pendingResourceArguments(details, edits, !!target && jobActions(target, user).includes("nice"));
+    if (this.settings().binDirectory !== directory) {
+      throw new UserError("The Slurm command directory changed. Refresh the queue and try again.");
+    }
+    if (args.length) { await this.run("scontrol", ["update", `JobId=${details.id}`, ...args]); }
   }
 
   async resources(kind: ResourceKind): Promise<ClusterResource[]> {

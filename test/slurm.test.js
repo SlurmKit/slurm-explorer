@@ -4,8 +4,9 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { parseQueue, parseControl, parseAccounting, validateJobId, escapeHtml, SEPARATOR } = require("../dist/model");
-const { SlurmClient, jobActions, niceValue, runCommand } = require("../dist/slurm");
+const { SlurmClient, detailActionTarget, jobActions, niceValue, runCommand } = require("../dist/slurm");
 const { logPath, readTail } = require("../dist/logs");
+const { pendingResourceArguments, pendingResources } = require("../dist/pendingResources");
 
 const queueLine = ["123_4", "alice", "PENDING", "gpu", "0:00", "1:00:00", "1", "8", "16G", "gpu:1", "(Resources)", "23500", "0", "2026-11-09T10:00:00", "train | test"].join(SEPARATOR);
 const accountingLine = ["123_4", "train | test", "alice", "COMPLETED", "gpu", "00:04:00", "01:00:00", "8", "16Gn", "cpu=8,gres/gpu=1", "node01", "0:0", "2026-11-09T10:00:00", "2026-11-09T10:04:00", "/shared/run with spaces"].join(SEPARATOR);
@@ -202,9 +203,14 @@ test("job actions use exact job IDs, current state and controller permissions", 
   const [pending] = parseQueue(queueLine);
   const held = { ...pending, reason: "(JobHeldUser)", priority: "0" };
   const running = { ...pending, state: "RUNNING" };
-  assert.deepEqual(jobActions(pending, "alice"), ["hold", "nice", "cancel"]);
-  assert.deepEqual(jobActions(held, "alice"), ["release", "cancel"]);
-  assert.deepEqual(jobActions({ ...held, reason: "(JobHeldAdmin)" }, "alice"), ["cancel"]);
+  assert.deepEqual(jobActions(pending, "alice"), ["hold", "resources", "nice", "cancel"]);
+  assert.deepEqual(jobActions(held, "alice"), ["release", "resources", "cancel"]);
+  assert.deepEqual(jobActions({ ...held, reason: "(JobHeldAdmin)" }, "alice"), ["resources", "cancel"]);
+  for (const state of ["REQUEUED", "REQUEUE_FED"]) {
+    assert.ok(jobActions({ ...pending, state }, "alice").includes("resources"));
+    assert.deepEqual(jobActions({ ...pending, state, reason: "(Cleaning)" }, "alice"), ["cancel"]);
+  }
+  assert.deepEqual(jobActions({ ...held, state: "REQUEUE_HOLD", reason: "None" }, "alice"), ["resources", "cancel"]);
   assert.deepEqual(jobActions(pending, "bob"), []);
   assert.deepEqual(jobActions({ ...pending, id: "123+0" }, "alice"), []);
   assert.deepEqual(jobActions({ ...pending, state: "FAILED" }, "alice"), []);
@@ -256,4 +262,71 @@ test("Nice accepts zero and signed integers within Slurm's range", () => {
   for (const value of ["", "1.5", "2e3", "2147483646", "-2147483646", "10 Priority=0"]) {
     assert.throws(() => niceValue(value), /integer between/);
   }
+});
+
+test("pending resource edits preserve CPU shape, memory basis and unrelated GPU-scope requests", () => {
+  const details = { fields: {
+    NumCPUs: "4", NumTasks: "1", NumNodes: "1", "CPUs/Task": "4", MinCPUsNode: "4",
+    MinMemoryCPU: "2G", TresPerNode: "gres/gpu:a100:2,gres/scratch:1000",
+    TresPerTask: "cpu=4", TimeLimit: "1:00:00", Partition: "gpu"
+  } };
+  const edits = new Map(pendingResources(details).map(item => [item.key, item]));
+  assert.deepEqual(edits.get("NumCPUs").arguments("8"),
+    ["NumCPUs=8", "CPUsPerTask=8", "MinCPUsNode=8", "TresPerTask=cpu=8"]);
+  assert.deepEqual(edits.get("MinMemoryCPU").arguments("4G"), ["MinMemoryCPU=4096"]);
+  assert.deepEqual(edits.get("TresPerNode").arguments("3"), ["TresPerNode=gres/gpu:a100:3,gres/scratch:1000"]);
+  assert.throws(() => edits.get("Partition").arguments("gpu Nice=0"), /partition name/);
+  assert.throws(() => edits.get("NumCPUs").arguments("0"), /Enter an integer/);
+  assert.throws(() => edits.get("MinMemoryCPU").arguments("99999999999999T"), /positive memory/);
+  assert.equal(pendingResources({ fields: { ...details.fields, TresPerJob: "gres/gpu:1" } })
+    .some(option => option.key.startsWith("TresPer")), false);
+  const adding = pendingResources({ fields: { TresPerNode: "gres/scratch:25" } })[0];
+  assert.deepEqual(adding.arguments("1"), ["TresPerNode=gres/scratch:25,gres/gpu:1"]);
+});
+
+test("combined CPU, GPU and priority edits retain every per-task request", () => {
+  const details = { id: "123", fields: {
+    NumTasks: "1", NumNodes: "1", NumCPUs: "4", "CPUs/Task": "4", MinCPUsNode: "4",
+    TresPerTask: "cpu=4,gres/gpu:a100:1", Nice: "0", MinMemoryCPU: "2G"
+  } };
+  const edits = [
+    { key: "NumCPUs", previous: "4", value: "8" },
+    { key: "TresPerTask", previous: "1", value: "2" },
+    { key: "Nice", previous: "0", value: "10" }
+  ];
+  const expected = ["NumCPUs=8", "CPUsPerTask=8", "MinCPUsNode=8", "TresPerTask=cpu=8,gres/gpu:a100:2", "Nice=10"];
+  for (const order of [edits, [...edits].reverse()]) {
+    assert.deepEqual(new Set(pendingResourceArguments(details, order, true)), new Set(expected));
+  }
+  assert.throws(() => pendingResourceArguments(details, edits, false), /resource request.*changed/);
+});
+
+test("pending resource writes recheck exact ownership, submission, state and the edited field", async () => {
+  const record = "JobId=456 ArrayJobId=123 ArrayTaskId=4 UserId=alice(1000) JobState=PENDING " +
+    "Reason=JobHeldUser Priority=0 SubmitTime=2026-11-27T12:00:00 MinMemoryNode=4G";
+  const target = detailActionTarget(parseControl(record, "123_4"));
+  assert.equal(target.id, "123_4");
+  const writes = [];
+  let current = record;
+  const client = new SlurmClient(defaultSettings, () => {}, async (_command, args) => {
+    if (args[0] === "show") { return current; }
+    writes.push(args);
+    return "";
+  });
+  const edit = { key: "MinMemoryNode", previous: "4G", value: "8G" };
+  await client.updatePendingResources(target, "alice", [edit]);
+  assert.deepEqual(writes, [["update", "JobId=123_4", "MinMemoryNode=8192"]]);
+
+  current = record.replace("MinMemoryNode=4G", "MinMemoryNode=6G");
+  await assert.rejects(client.updatePendingResources(target, "alice", [edit]), /resource request.*changed/);
+  for (const changed of [
+    record.replace("PENDING", "RUNNING"),
+    record.replace("alice(1000)", "bob(1001)"),
+    record.replace("ArrayTaskId=4", "ArrayTaskId=5"),
+    record.replace("12:00:00", "12:01:00")
+  ]) {
+    current = changed;
+    await assert.rejects(client.updatePendingResources(target, "alice", [edit]), /no longer available/);
+  }
+  assert.equal(writes.length, 1);
 });

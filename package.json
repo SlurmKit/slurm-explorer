@@ -2,7 +2,7 @@
   "name": "slurm-explorer",
   "displayName": "Slurm Explorer: Jobs, Nodes & Partitions",
   "description": "%extension.description%",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "publisher": "xx025",
   "license": "MIT",
   "engines": {

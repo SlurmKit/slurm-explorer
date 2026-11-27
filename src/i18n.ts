@@ -5,6 +5,7 @@ const chinese: Record<string, string> = {
   "Priority {0}": "优先级 {0}",
   "Scheduling priority": "调度优先级",
   "Nice {0}": "Nice 值 {0}",
+  "Job actions": "作业操作",
   "Cancel job": "取消作业",
   "Hold job": "暂缓排队",
   "Release job": "恢复排队",

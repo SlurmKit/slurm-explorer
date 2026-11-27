@@ -714,13 +714,14 @@ test("queue background capture saves only login-user jobs without loading histor
   } finally {app.dispose();fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test("job menu confirms cancellation and refreshes priority in the queue and open details", async () => {
+test("job actions are available from the tree and active job details", async () => {
   const app = harness(undefined, undefined, { user: "*" });
   try {
     const pending = { ...app.jobs[0], state: "PENDING", reason: "(Priority)" };
     app.jobs = [pending, app.jobs[1]];
     app.detailsHandler = async id => ({
       id, source: "scontrol", raw: "", fields: {
+        JobId: id, UserId: `${app.own}(1000)`, SubmitTime: pending.submitted,
         Priority: app.jobs[0].priority, Nice: app.jobs[0].nice, JobState: app.jobs[0].state
       }
     });
@@ -734,6 +735,12 @@ test("job menu confirms cancellation and refreshes priority in the queue and ope
     await app.run("slurm.details", node);
     assert.match(app.panels[0].webview.html, /<th>Scheduling priority<\/th><td>23500<\/td>/);
     assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>0<\/td>/);
+    for (const action of ["hold", "nice", "cancel"]) {
+      assert.ok(app.panels[0].webview.html.includes(`data-action="job-${action}"`));
+    }
+    assert.doesNotMatch(app.panels[0].webview.html, /data-action="job-requeue"/);
+    await app.run("slurm.details", { kind: "historyJob", details: app.historyData[0] });
+    assert.doesNotMatch(app.panels[1].webview.html, /data-action="job-/);
 
     app.selections.push("cancel");
     await app.run("slurm.manageJob", node);
@@ -744,16 +751,16 @@ test("job menu confirms cancellation and refreshes priority in the queue and ope
     app.operateHandler = async () => {
       app.jobs = [{ ...pending, priority: "23400", nice: "100" }, app.jobs[1]];
     };
-    app.selections.push("nice");
     app.inputs.push("100");
-    await app.run("slurm.manageJob", node);
+    const quickPicks = app.quickPickCalls;
+    await app.panels[0].receive({ action: "job-nice" });
+    assert.equal(app.quickPickCalls, quickPicks);
     assert.deepEqual(app.operations, [{ id: "42", user: app.own, action: "nice", value: "100" }]);
     assert.match(app.tree.getTreeItem({ kind: "job", job: app.tree.jobs[0] }).description, /Priority 23400/);
     assert.match(app.panels[0].webview.html, /<th>Nice<\/th><td>100<\/td>/);
 
-    app.selections.push("cancel");
     app.confirmations.push(true);
-    await app.run("slurm.manageJob", node);
+    await app.panels[0].receive({ action: "job-cancel" });
     assert.equal(app.operations.at(-1).action, "cancel");
     assert.deepEqual(app.errors, []);
   } finally { app.dispose(); }

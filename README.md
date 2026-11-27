@@ -41,7 +41,7 @@ Slurm privacy settings and filesystem permissions still apply when viewing other
 
 ## Manage jobs
 
-Right-click an eligible job you own and choose **Manage Slurm Job…**. Pending jobs show their scheduling priority in the list. Job details show both the priority calculated by Slurm and the Nice adjustment when available.
+Open the details for an eligible job you own to see the available actions at the top. You can also right-click the job and choose **Manage Slurm Job…**. Pending jobs show their scheduling priority in the list. Job details show both the priority calculated by Slurm and the Nice adjustment when available.
 
 - **Pending:** Hold, cancel, or adjust Nice. Enter zero to clear the Nice adjustment. Positive values lower priority, and negative values require Slurm privileges.
 - **Held by you:** Release to make the job eligible for scheduling again, or cancel it.

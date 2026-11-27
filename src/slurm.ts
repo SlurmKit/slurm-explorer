@@ -12,7 +12,9 @@ export interface Settings {
 
 export type JobAction = "cancel" | "hold" | "release" | "requeue" | "nice";
 
-export function jobActions(job: Job, user: string): JobAction[] {
+export type JobActionTarget = Pick<Job, "id" | "user" | "state" | "reason" | "priority" | "submitted">;
+
+export function jobActions(job: JobActionTarget, user: string): JobAction[] {
   if (job.user !== user || !/^\d+(?:_\d+)?$/.test(job.id)) { return []; }
   if (job.state === "RUNNING" || job.state === "SUSPENDED") { return ["cancel", "requeue"]; }
   if (job.state !== "PENDING" && job.state !== "REQUEUE_HOLD") { return []; }
@@ -82,7 +84,7 @@ export class SlurmClient {
     return parseQueue(await this.run("squeue", ["--noheader", "--array", "--states=all", `--format=${format}`, ...filters]));
   }
 
-  async currentJob(previous: Job, user: string): Promise<Job> {
+  async currentJob(previous: JobActionTarget, user: string): Promise<Job> {
     const { id } = previous;
     if (!jobActions(previous, user).length) {
       throw new UserError("No job actions are available for job {0}.", [id]);
@@ -96,7 +98,7 @@ export class SlurmClient {
     return job;
   }
 
-  async operate(previous: Job, user: string, action: JobAction, value = ""): Promise<void> {
+  async operate(previous: JobActionTarget, user: string, action: JobAction, value = ""): Promise<void> {
     const directory = this.settings().binDirectory;
     const job = await this.currentJob(previous, user);
     const id = job.id;
